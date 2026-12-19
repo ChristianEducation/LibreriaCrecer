@@ -1,4 +1,12 @@
-import { assertChilexpressEndpoint, assertChilexpressKey, chilexpressConfig, isValidChilexpressRut } from "./config";
+import {
+  assertChilexpressEndpoint,
+  assertChilexpressKey,
+  chilexpressConfig,
+  isRealShipmentAllowed,
+  isValidChilexpressRut,
+} from "./config";
+import { ChilexpressApiError, ChilexpressPreflightError, sanitizeChilexpressText } from "./errors";
+import { normalizeShipmentRequest } from "./shipment-rules";
 import type {
   ChilexpressCoverageArea,
   ChilexpressCoverageRequest,
@@ -6,6 +14,7 @@ import type {
   ChilexpressRateRequest,
   ChilexpressShipmentRequest,
   ChilexpressShipmentResponse,
+  ChilexpressTrackingResult,
 } from "./types";
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -114,35 +123,72 @@ async function requestChilexpress<TResponse>({
   try {
     const url = normalizeEndpoint(endpoint, path);
 
-    const response = await fetch(url, {
-      method,
-      headers: {
-        "Content-Type": "application/json",
-        [getHeaderName()]: apiKey,
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
-      cache: "no-store",
-    });
-
-    const payload = (await response.json().catch(() => ({}))) as TResponse & {
-      statusDescription?: string;
-      message?: string;
-    };
-
-    if (!response.ok) {
-      const message =
-        payload.statusDescription ??
-        payload.message ??
-        `Chilexpress request failed with status ${response.status}.`;
-      throw new Error(message);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          [getHeaderName()]: apiKey,
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+        cache: "no-store",
+      });
+    } catch (error) {
+      // Timeout o red caida: la solicitud pudo haber llegado y procesarse. Resultado INCIERTO.
+      const aborted = error instanceof Error && error.name === "AbortError";
+      throw new ChilexpressApiError(
+        aborted
+          ? "Chilexpress no respondio dentro del tiempo limite."
+          : "No se pudo comunicar con Chilexpress.",
+        { kind: "uncertain" },
+      );
     }
 
-    return payload;
+    let payload: (TResponse & ChilexpressEnvelope) | null;
+    try {
+      payload = (await response.json()) as TResponse & ChilexpressEnvelope;
+    } catch {
+      payload = null;
+    }
+
+    if (!response.ok) {
+      const apiStatusCode = typeof payload?.statusCode === "number" ? payload.statusCode : null;
+      const description = sanitizeChilexpressText(payload?.statusDescription ?? payload?.message ?? "");
+      const apiErrors = (Array.isArray(payload?.errors) ? payload.errors : [])
+        .map((entry) => sanitizeChilexpressText(entry))
+        .filter(Boolean)
+        .slice(0, 10);
+
+      const parts = [
+        `Chilexpress respondio HTTP ${response.status}${apiStatusCode !== null && apiStatusCode !== response.status ? ` (codigo ${apiStatusCode})` : ""}`,
+        description,
+        ...apiErrors,
+      ].filter(Boolean);
+
+      // 5xx: el servidor pudo fallar despues de crear la OT -> incierto. 4xx: rechazo explicito.
+      throw new ChilexpressApiError(parts.join(": "), {
+        kind: response.status >= 500 ? "uncertain" : "rejected",
+        httpStatus: response.status,
+        apiStatusCode,
+        apiErrors,
+      });
+    }
+
+    // 2xx sin cuerpo JSON legible: el llamador decide si es utilizable.
+    return (payload ?? ({} as TResponse & ChilexpressEnvelope)) as TResponse;
   } finally {
     clearTimeout(timeout);
   }
 }
+
+type ChilexpressEnvelope = {
+  statusCode?: number;
+  statusDescription?: string;
+  message?: string;
+  errors?: unknown;
+};
 
 function extractCoverageAreas(payload: unknown): ChilexpressCoverageArea[] {
   if (!payload || typeof payload !== "object") {
@@ -239,8 +285,21 @@ type RawTransportOrderDetail = {
   transportOrderNumber?: number | string;
   reference?: string;
   serviceDescription?: string;
+  statusCode?: number;
+  statusDescription?: string;
   label?: { labelData?: string; labelType?: string } | null;
 };
+
+function toFiniteNumberOrNull(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  return null;
+}
+
+/** Una OT real son varios digitos y nunca 0 (el contrato la define numeric(12)). */
+export function isValidTransportOrderNumber(value: string | null): value is string {
+  return value !== null && /^[1-9]\d{5,14}$/.test(value);
+}
 
 /**
  * No asume que `transportOrderNumber` es siempre string: la API a veces lo
@@ -254,15 +313,42 @@ export function parseTransportOrderResponse(payload: unknown): ChilexpressShipme
       ? (payload as { data?: unknown }).data
       : undefined;
 
+  const apiStatusCode =
+    payload && typeof payload === "object" ? toFiniteNumberOrNull((payload as { statusCode?: unknown }).statusCode) : null;
+  const headerRaw = data && typeof data === "object" ? (data as { header?: unknown }).header : undefined;
+  const header = headerRaw && typeof headerRaw === "object" ? (headerRaw as { certificateNumber?: unknown; countOfGeneratedOrders?: unknown }) : undefined;
+  const rawCertificate = header?.certificateNumber;
+  const certificateNumber =
+    rawCertificate !== undefined && rawCertificate !== null && String(rawCertificate).trim() !== "" && String(rawCertificate) !== "0"
+      ? String(rawCertificate)
+      : null;
+  const generatedOrders = toFiniteNumberOrNull(header?.countOfGeneratedOrders);
+
   const detailRaw = data && typeof data === "object" ? (data as { detail?: unknown }).detail : undefined;
   const details = Array.isArray(detailRaw) ? detailRaw : detailRaw ? [detailRaw] : [];
   const first = details[0] as RawTransportOrderDetail | undefined;
 
   if (!first) {
-    return { transportOrderNumber: null, reference: null, serviceDescription: null, labelData: null, labelMimeType: null, raw: payload };
+    return {
+      transportOrderNumber: null,
+      certificateNumber,
+      reference: null,
+      serviceDescription: null,
+      apiStatusCode,
+      detailStatusCode: null,
+      generatedOrders,
+      detailCount: 0,
+      labelData: null,
+      labelMimeType: null,
+      raw: payload,
+    };
   }
 
-  const rawLabelData = first.label?.labelData?.trim();
+  // En la CREACION la etiqueta viene dentro del detalle (data.detail[0].label). En la REIMPRESION
+  // (probado en QA) `data.detail` es un objeto y la etiqueta viene como hermana: data.label.
+  const siblingLabel =
+    data && typeof data === "object" ? (data as { label?: { labelData?: string; labelType?: string } | null }).label : undefined;
+  const rawLabelData = (first.label ?? siblingLabel)?.labelData?.trim();
   // labelType=2 siempre entrega base64 binario. Si llegara una URL (caso no
   // documentado para este labelType), no se puede decodificar como base64:
   // se descarta para no subir basura a Storage.
@@ -273,12 +359,70 @@ export function parseTransportOrderResponse(payload: unknown): ChilexpressShipme
       first.transportOrderNumber !== undefined && first.transportOrderNumber !== null
         ? String(first.transportOrderNumber)
         : null,
+    certificateNumber,
     reference: first.reference ?? null,
     serviceDescription: first.serviceDescription ?? null,
+    apiStatusCode,
+    detailStatusCode: toFiniteNumberOrNull(first.statusCode),
+    generatedOrders,
+    detailCount: details.length,
     labelData,
     labelMimeType: labelData ? detectLabelMimeType(labelData) : null,
     raw: payload,
   };
+}
+
+/**
+ * Valida que una respuesta 2xx de POST /transport-orders sea realmente una OT creada:
+ *   - statusCode general = 0 y statusCode del detalle = 0 (si viene),
+ *   - exactamente un detalle (enviamos un bulto), con numero de OT valido (>0),
+ *   - countOfGeneratedOrders = 1 (si viene) y la referencia devuelta coincide con la nuestra.
+ * Si hay una OT valida pero los codigos son incoherentes, el resultado es INCIERTO (la OT puede
+ * existir y no hay que reintentar a ciegas). Si no hay OT y hay un codigo de error, fue RECHAZADA.
+ */
+export function assertTransportOrderCreated(
+  response: ChilexpressShipmentResponse,
+  expected: { reference: string },
+): ChilexpressShipmentResponse {
+  const hasOt = isValidTransportOrderNumber(response.transportOrderNumber);
+  const generatedOk = response.generatedOrders === null || response.generatedOrders === 1;
+  const referenceOk = response.reference === null || response.reference === expected.reference;
+  const healthy =
+    hasOt &&
+    response.apiStatusCode === 0 &&
+    (response.detailStatusCode === null || response.detailStatusCode === 0) &&
+    response.detailCount === 1 &&
+    generatedOk &&
+    referenceOk;
+
+  if (healthy) {
+    return response;
+  }
+
+  const raw = (response.raw && typeof response.raw === "object" ? response.raw : {}) as {
+    statusDescription?: unknown;
+    errors?: unknown;
+  };
+  const description = sanitizeChilexpressText(raw.statusDescription ?? "");
+  const apiErrors = (Array.isArray(raw.errors) ? raw.errors : []).map((entry) => sanitizeChilexpressText(entry)).filter(Boolean);
+  const summary = [
+    `Respuesta de Chilexpress no valida para crear la OT (codigo ${response.apiStatusCode ?? "?"}, detalle ${response.detailStatusCode ?? "?"})`,
+    description,
+    ...apiErrors,
+  ]
+    .filter(Boolean)
+    .join(": ");
+
+  const definitelyRejected =
+    !hasOt &&
+    ((response.apiStatusCode !== null && response.apiStatusCode !== 0) ||
+      (response.detailStatusCode !== null && response.detailStatusCode !== 0));
+
+  throw new ChilexpressApiError(summary, {
+    kind: definitelyRejected ? "rejected" : "uncertain",
+    apiStatusCode: response.apiStatusCode,
+    apiErrors,
+  });
 }
 
 function getStringField(source: Record<string, unknown> | undefined, keys: string[]): string | undefined {
@@ -362,47 +506,79 @@ export async function getRates(params: ChilexpressRateRequest): Promise<Chilexpr
 
 /**
  * Arma el body oficial de /transport-orders (header + details[].addresses/contacts/packages)
- * segun rest-transport-orders-api.json. Exportado como funcion pura para poder testearlo
- * sin llamar a la red.
+ * segun rest-transport-orders-api.json y el ejemplo "Generar envio" de la coleccion Postman.
+ * Exportado como funcion pura para poder testearlo sin llamar a la red.
+ *
+ * - `marketplaceRut` y `sellerRut` son OPCIONALES en el contrato y Crecer NO es un marketplace:
+ *   por defecto se OMITEN del header. Mandar el RUT de la empresa en ambos hacia que Chilexpress
+ *   validara una relacion Marketplace/Seller inexistente y rechazara la OT. Solo se incluyen si el
+ *   llamador los pasa explicitamente (cuentas Marketplace).
+ * - `groupReference` va vacio: el contrato lo reserva para multibulto ("Para OT individuales, el
+ *   campo debera enviarse vacio").
+ * - Los campos numericos del contrato (peso, medidas, codigos, valor declarado) van como numeros,
+ *   igual que en el ejemplo oficial; customerCardNumber y streetNumber van como texto.
  */
 export function buildTransportOrderPayload(params: {
   request: ChilexpressShipmentRequest;
   customerCardNumber: string;
-  marketplaceRut: string;
-  sellerRut: string;
   productType: number;
   declaredContent: number;
+  marketplaceRut?: string | null;
+  sellerRut?: string | null;
 }) {
-  const { request, customerCardNumber, marketplaceRut, sellerRut, productType, declaredContent } = params;
+  const { request, productType, declaredContent } = params;
+  const shipment = normalizeShipmentRequest(request, params.customerCardNumber);
+
+  const header: {
+    certificateNumber: number;
+    customerCardNumber: string;
+    countyOfOriginCoverageCode: string;
+    labelType: 0 | 1 | 2;
+    marketplaceRut?: string;
+    sellerRut?: string;
+  } = {
+    certificateNumber: 0,
+    customerCardNumber: shipment.customerCardNumber,
+    countyOfOriginCoverageCode: shipment.originCoverageCode,
+    labelType: request.labelType,
+  };
+
+  const marketplaceRut = params.marketplaceRut?.trim();
+  const sellerRut = params.sellerRut?.trim();
+  if (marketplaceRut) {
+    if (!isValidChilexpressRut(marketplaceRut)) {
+      throw new ChilexpressPreflightError("invalid_shipment_data", "marketplaceRut debe ir sin puntos ni digito verificador.");
+    }
+    header.marketplaceRut = marketplaceRut;
+  }
+  if (sellerRut) {
+    if (!isValidChilexpressRut(sellerRut)) {
+      throw new ChilexpressPreflightError("invalid_shipment_data", "sellerRut debe ir sin puntos ni digito verificador.");
+    }
+    header.sellerRut = sellerRut;
+  }
 
   return {
-    header: {
-      certificateNumber: 0,
-      customerCardNumber,
-      countyOfOriginCoverageCode: request.originCoverageCode,
-      labelType: request.labelType,
-      marketplaceRut,
-      sellerRut,
-    },
+    header,
     details: [
       {
         addresses: [
           {
             addressId: 0,
-            countyCoverageCode: request.destinationCoverageCode,
-            streetName: request.address.street,
-            streetNumber: request.address.number,
-            supplement: request.address.apartment ?? "",
+            countyCoverageCode: shipment.destinationCoverageCode,
+            streetName: shipment.destination.streetName,
+            streetNumber: shipment.destination.streetNumber,
+            supplement: shipment.destination.supplement,
             addressType: "DEST",
             deliveryOnCommercialOffice: false,
-            observation: request.address.observation ?? "",
+            observation: shipment.destination.observation,
           },
           {
             addressId: 0,
-            countyCoverageCode: request.originCoverageCode,
-            streetName: request.sender.street,
-            streetNumber: request.sender.number,
-            supplement: request.sender.apartment ?? "",
+            countyCoverageCode: shipment.originCoverageCode,
+            streetName: shipment.sender.streetName,
+            streetNumber: shipment.sender.streetNumber,
+            supplement: shipment.sender.supplement,
             addressType: "DEV",
             deliveryOnCommercialOffice: false,
             observation: "",
@@ -410,33 +586,30 @@ export function buildTransportOrderPayload(params: {
         ],
         contacts: [
           {
-            name: request.sender.name,
-            phoneNumber: request.sender.phone,
-            mail: request.sender.email,
-            contactType: "R",
-          },
-          {
-            name: request.recipient.name,
-            phoneNumber: request.recipient.phone,
-            mail: request.recipient.email,
+            name: shipment.recipient.name,
+            phoneNumber: shipment.recipient.phone,
+            mail: shipment.recipient.mail,
             contactType: "D",
           },
+          {
+            name: shipment.senderContact.name,
+            phoneNumber: shipment.senderContact.phone,
+            mail: shipment.senderContact.mail,
+            contactType: "R",
+          },
         ],
-        // Package (rest-transport-orders-api.json) tipa weight/height/width/length,
-        // serviceDeliveryCode, productCode, declaredValue y declaredContent como
-        // string — se respeta el contrato tal cual.
         packages: [
           {
-            weight: String(request.package.weightKg),
-            height: String(request.package.heightCm),
-            width: String(request.package.widthCm),
-            length: String(request.package.lengthCm),
-            serviceDeliveryCode: request.serviceTypeCode,
-            productCode: String(productType),
-            deliveryReference: request.orderNumber,
-            groupReference: request.orderNumber,
-            declaredValue: String(request.declaredWorth),
-            declaredContent: String(declaredContent),
+            weight: shipment.package.weight,
+            height: shipment.package.height,
+            width: shipment.package.width,
+            length: shipment.package.length,
+            serviceDeliveryCode: shipment.package.serviceDeliveryCode,
+            productCode: productType,
+            deliveryReference: shipment.package.deliveryReference,
+            groupReference: "",
+            declaredValue: shipment.package.declaredValue,
+            declaredContent,
           },
         ],
       },
@@ -448,22 +621,27 @@ export async function createShipment(
   request: ChilexpressShipmentRequest,
   options: { productType: number; declaredContent: number },
 ): Promise<ChilexpressShipmentResponse> {
-  assertChilexpressKey(chilexpressConfig.shipmentApiKey, "CHILEXPRESS_SHIPMENT_API_KEY");
-  assertChilexpressEndpoint(chilexpressConfig.shipmentEndpoint, "CHILEXPRESS_SHIPMENT_ENDPOINT");
-  assertChilexpressKey(chilexpressConfig.tcc, "CHILEXPRESS_TCC");
-  assertChilexpressKey(chilexpressConfig.senderRut, "CHILEXPRESS_SENDER_RUT");
+  // Todo lo que falla antes de la llamada es ChilexpressPreflightError: sabemos que NO se envio nada.
+  for (const [value, name] of [
+    [chilexpressConfig.shipmentApiKey, "CHILEXPRESS_SHIPMENT_API_KEY"],
+    [chilexpressConfig.shipmentEndpoint, "CHILEXPRESS_SHIPMENT_ENDPOINT"],
+    [chilexpressConfig.tcc, "CHILEXPRESS_TCC"],
+  ] as const) {
+    if (!value) {
+      throw new ChilexpressPreflightError("missing_config", `${name} es obligatoria para generar la etiqueta Chilexpress.`);
+    }
+  }
 
-  if (!isValidChilexpressRut(chilexpressConfig.senderRut)) {
-    throw new Error(
-      "CHILEXPRESS_SENDER_RUT invalido: debe ir sin puntos ni digito verificador (solo digitos), tal como lo exige Chilexpress en produccion.",
+  if (!isRealShipmentAllowed(chilexpressConfig.shipmentEndpoint)) {
+    throw new ChilexpressPreflightError(
+      "missing_config",
+      "Bloqueado: este entorno (localhost o preview) apunta a Chilexpress de PRODUCCION y crearia un despacho real y facturable. Usa el ambiente QA con credenciales de prueba.",
     );
   }
 
   const body = buildTransportOrderPayload({
     request,
     customerCardNumber: chilexpressConfig.tcc,
-    marketplaceRut: chilexpressConfig.senderRut,
-    sellerRut: chilexpressConfig.senderRut,
     productType: options.productType,
     declaredContent: options.declaredContent,
   });
@@ -476,7 +654,110 @@ export async function createShipment(
     body,
   });
 
-  return parseTransportOrderResponse(payload);
+  return assertTransportOrderCreated(parseTransportOrderResponse(payload), {
+    reference: body.details[0].packages[0].deliveryReference,
+  });
+}
+
+/**
+ * Consulta individual (POST /tracking). Solo lectura; no depende de webhooks. Requiere el RUT de la
+ * empresa dueña de la OT (sin DV): con otro RUT Chilexpress responde -40; con una OT inexistente o aun
+ * no disponible, -41. Se puede consultar por numero de OT o por la referencia que nosotros mandamos
+ * (deliveryReference = numero de pedido).
+ *
+ * OJO: statusCode -41 ("La OT no se encuentra disponible para consultar") no distingue entre
+ * "no existe" y "aun no disponible": por eso `found: false` NUNCA se usa como prueba de que se
+ * puede crear otra OT sin verificacion humana.
+ */
+async function requestTracking(body: {
+  transportOrderNumber: number;
+  reference: string;
+  showTrackingEvents: 0 | 1;
+}): Promise<ChilexpressTrackingResult> {
+  if (!chilexpressConfig.shipmentApiKey || !chilexpressConfig.shipmentEndpoint) {
+    throw new ChilexpressPreflightError("missing_config", "Faltan CHILEXPRESS_SHIPMENT_API_KEY / CHILEXPRESS_SHIPMENT_ENDPOINT.");
+  }
+  if (!isValidChilexpressRut(chilexpressConfig.senderRut)) {
+    throw new ChilexpressPreflightError("missing_config", "CHILEXPRESS_SENDER_RUT debe ser el RUT de la empresa sin puntos ni digito verificador.");
+  }
+
+  try {
+    const payload = await requestChilexpress<unknown>({
+      apiKey: chilexpressConfig.shipmentApiKey,
+      endpoint: chilexpressConfig.shipmentEndpoint,
+      path: "/tracking",
+      method: "POST",
+      body: { ...body, rut: Number(chilexpressConfig.senderRut) },
+    });
+
+    return parseTrackingResponse(payload);
+  } catch (error) {
+    // 4xx con codigo de negocio (-40 RUT, -41 no disponible): no es una falla tecnica.
+    if (error instanceof ChilexpressApiError && error.kind === "rejected") {
+      return { found: false, apiStatusCode: error.apiStatusCode, description: sanitizeChilexpressText(error.message) };
+    }
+    throw error;
+  }
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+}
+
+/** Interpreta data.transportOrderData / trackingEvents / deliveryData. Solo devuelve lo que la UI necesita. */
+export function parseTrackingResponse(payload: unknown): ChilexpressTrackingResult {
+  const data = payload && typeof payload === "object" ? (payload as { data?: Record<string, unknown> | null }).data : undefined;
+  const ot = (data?.transportOrderData ?? undefined) as Record<string, unknown> | undefined;
+  const otNumber = ot?.transportOrderNumber !== undefined && ot?.transportOrderNumber !== null ? String(ot.transportOrderNumber).replace(/\.0+$/, "") : null;
+
+  if (!isValidTransportOrderNumber(otNumber)) {
+    return { found: false, apiStatusCode: null, description: "Respuesta sin numero de OT." };
+  }
+
+  const rawEvents = Array.isArray(data?.trackingEvents) ? (data?.trackingEvents as Array<Record<string, unknown>>) : [];
+  const events = rawEvents
+    .map((event) => ({
+      dateTime: textOrNull(event.eventDateTime),
+      description: textOrNull(event.description) ?? "",
+      location: textOrNull(event.location),
+      motive: textOrNull(event.motive),
+      clientDescription: textOrNull((event.code as Record<string, unknown> | undefined)?.clientEventDescription),
+    }))
+    .filter((event) => event.description !== "")
+    .sort((a, b) => (b.dateTime ?? "").localeCompare(a.dateTime ?? ""));
+
+  const deliveryRaw = (data?.deliveryData ?? undefined) as Record<string, unknown> | undefined;
+  const receptorName = textOrNull(deliveryRaw?.receptorName);
+  const deliveredAt = textOrNull(deliveryRaw?.deliveryDateTime);
+
+  return {
+    found: true,
+    transportOrderNumber: otNumber,
+    certificateNumber: textOrNull(ot?.certificateNumber),
+    reference: textOrNull(ot?.reference),
+    status: textOrNull(ot?.status),
+    service: textOrNull(ot?.service),
+    locationStatus: textOrNull(ot?.locationStatus),
+    events,
+    delivery: receptorName || deliveredAt ? { receptorName, deliveredAt } : null,
+  };
+}
+
+/** Busca una OT por la referencia que mandamos (numero de pedido). Sirve para reconciliar tras un timeout. */
+export async function findTransportOrderByReference(reference: string): Promise<ChilexpressTrackingResult> {
+  return requestTracking({ transportOrderNumber: 0, reference, showTrackingEvents: 0 });
+}
+
+/** Estado actual (y opcionalmente historial) de una OT existente, por su numero. Solo lectura. */
+export async function getTransportOrderTracking(
+  transportOrderNumber: string,
+  options: { includeEvents?: boolean } = {},
+): Promise<ChilexpressTrackingResult> {
+  const parsed = Number(transportOrderNumber);
+  if (!isValidTransportOrderNumber(transportOrderNumber) || !Number.isSafeInteger(parsed)) {
+    throw new ChilexpressPreflightError("invalid_shipment_data", "Numero de OT invalido para consultar el seguimiento.");
+  }
+  return requestTracking({ transportOrderNumber: parsed, reference: "", showTrackingEvents: options.includeEvents ? 1 : 0 });
 }
 
 /**
@@ -523,7 +804,21 @@ export async function reprintLabel(
     body,
   });
 
-  return parseTransportOrderResponse(payload);
+  const parsed = parseTransportOrderResponse(payload);
+
+  // Seguridad: la etiqueta que se guarda debe ser de la OT pedida y la respuesta debe ser exitosa.
+  if (
+    (parsed.apiStatusCode !== null && parsed.apiStatusCode !== 0) ||
+    (parsed.detailStatusCode !== null && parsed.detailStatusCode !== 0) ||
+    (parsed.transportOrderNumber !== null && parsed.transportOrderNumber !== String(body.transportOrderNumber))
+  ) {
+    throw new ChilexpressApiError("Chilexpress devolvio una respuesta de reimpresion no valida para esta OT.", {
+      kind: "rejected",
+      apiStatusCode: parsed.apiStatusCode,
+    });
+  }
+
+  return parsed;
 }
 
 // Mantenido por si en el futuro se necesita leer campos crudos de una respuesta

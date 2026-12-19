@@ -125,24 +125,32 @@ export default function AdminPedidosPage() {
   }
 
   async function handleGenerateTicket(orderId: string) {
-    const confirmed = window.confirm("¿Generar ticket Chilexpress y marcar este pedido como enviado?");
+    const confirmed = window.confirm("¿Generar la etiqueta Chilexpress de este pedido? Quedará en Preparando hasta que lo marques como enviado.");
     if (!confirmed) return;
 
     setUpdatingOrderId(orderId);
-    const response = await fetch(`/api/admin/pedidos/${orderId}/generar-ot`, { method: "POST" });
-    const payload = (await response.json().catch(() => null)) as { message?: string } | null;
+    try {
+      const response = await fetch(`/api/admin/pedidos/${orderId}/generar-ot`, { method: "POST" });
+      const payload = (await response.json().catch(() => null)) as { message?: string } | null;
 
-    if (!response.ok) {
-      toast({ message: payload?.message ?? "No se pudo generar la etiqueta Chilexpress.", variant: "error" });
+      if (!response.ok) {
+        toast({ message: payload?.message ?? "No se pudo generar la etiqueta Chilexpress.", variant: "error" });
+        return;
+      }
+
+      setOrders((current) =>
+        current.map((order) => (order.id === orderId ? { ...order, status: "preparing" } : order)),
+      );
+      toast({ message: "Etiqueta generada. El pedido queda en Preparando hasta que lo marques como enviado." });
+    } catch {
+      // Sin respuesta (red/timeout del navegador): la OT pudo haberse creado. No reintentar a ciegas.
+      toast({
+        message: "No se recibió respuesta. Recarga el pedido y revisa si la etiqueta se generó antes de reintentar.",
+        variant: "error",
+      });
+    } finally {
       setUpdatingOrderId(null);
-      return;
     }
-
-    setOrders((current) =>
-      current.map((order) => (order.id === orderId ? { ...order, status: "shipped" } : order)),
-    );
-    setUpdatingOrderId(null);
-    toast({ message: "Etiqueta Chilexpress generada — pedido marcado como enviado." });
   }
 
   const queryString = useMemo(() => {

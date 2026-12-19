@@ -10,7 +10,8 @@ export async function POST(_: Request, context: { params: Promise<Params> }) {
     const result = await generateChilexpressOtAdmin(id);
 
     if (!result.success) {
-      const statusCode = result.code === "order_not_found" ? 404 : 400;
+      const conflictCodes = ["generation_in_progress", "already_exists", "ot_uncertain", "ot_created_not_saved"];
+      const statusCode = result.code === "order_not_found" ? 404 : conflictCodes.includes(result.code) ? 409 : 400;
       return NextResponse.json(
         {
           error: result.code,

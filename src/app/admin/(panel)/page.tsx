@@ -55,7 +55,7 @@ function DashboardIcon({ name, size = 16, strokeWidth = 1.7 }: { name: Dashboard
 }
 
 type OrderStatusRow = {
-  id: "pending" | "paid" | "shipped" | "delivered";
+  id: "pending" | "paid" | "preparing" | "shipped" | "delivered";
   label: string;
   count: number;
   hint: string;
@@ -111,6 +111,14 @@ export default async function AdminPage() {
       tintBg: "rgba(63, 143, 107, 0.14)",
     },
     {
+      id: "preparing",
+      label: "Preparando",
+      count: stats.byStatus.preparing,
+      hint: "Etiqueta lista, por entregar a Chilexpress",
+      color: "var(--adm-info)",
+      tintBg: "rgba(79, 127, 168, 0.1)",
+    },
+    {
       id: "shipped",
       label: "Enviados",
       count: stats.byStatus.shipped,
@@ -149,6 +157,15 @@ export default async function AdminPage() {
       tintBg: "rgba(63, 143, 107, 0.14)",
     },
     {
+      id: "preparing",
+      label: "Pedidos preparando",
+      copy: stats.byStatus.preparing > 0 ? "Con etiqueta lista: entrégalos a Chilexpress y márcalos como enviados." : "Sin etiquetas esperando despacho.",
+      value: String(stats.byStatus.preparing),
+      icon: "package",
+      color: "var(--adm-info)",
+      tintBg: "rgba(79, 127, 168, 0.1)",
+    },
+    {
       id: "shipped",
       label: "Pedidos enviados",
       copy: stats.byStatus.shipped > 0 ? "En ruta hacia el cliente (despacho)." : "Sin envíos activos.",
@@ -183,6 +200,7 @@ export default async function AdminPage() {
   const statusIcons: Record<OrderStatusRow["id"], DashboardIconName> = {
     pending: "package",
     paid: "package",
+    preparing: "package",
     shipped: "truck",
     delivered: "check",
   };

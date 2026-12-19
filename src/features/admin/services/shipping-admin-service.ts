@@ -1,10 +1,14 @@
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 
-import { createShipment, reprintLabel } from "@/integrations/shipping/chilexpress/client";
+import { createShipment, findTransportOrderByReference, getTransportOrderTracking, reprintLabel } from "@/integrations/shipping/chilexpress/client";
+import { ChilexpressApiError, describeChilexpressError } from "@/integrations/shipping/chilexpress/errors";
+import { parseManualTransportOrderNumber } from "@/integrations/shipping/chilexpress/shipment-rules";
+import { notifyOrderShipped } from "@/features/checkout/services/shipment-notification-service";
+import { runGuardedOtCreation } from "@/integrations/shipping/chilexpress/ot-guard";
 import { getSignedChilexpressLabelUrl, isLegacyLabelValue, storeChilexpressLabel } from "@/integrations/shipping/chilexpress/label-storage";
 import { db } from "@/integrations/drizzle";
 import { orderAddresses, orderCustomers, orderItems, orders, shippingConfig, shippingPackages } from "@/integrations/drizzle/schema";
-import { calculateShippingCost, getActiveShippingConfig } from "@/features/checkout/services/shipping-service";
+import { calculateShippingCost, getActiveShippingConfig, resolveDeclaredWorth } from "@/features/checkout/services/shipping-service";
 
 type ShippingPackageInput = {
   name: string;
@@ -236,6 +240,9 @@ export async function generateChilexpressOtAdmin(orderId: string) {
   const totalQuantity = items.reduce((sum, item) => sum + item.quantity, 0);
   const config = await getActiveShippingConfig();
 
+  // Se declara fuera del try: el catch necesita saber si ya se dejo constancia del intento.
+  let intentWritten = false;
+
   try {
     let serviceTypeCode = order.chilexpressServiceTypeCode;
     let serviceDescription = order.chilexpressServiceDescription;
@@ -265,7 +272,7 @@ export async function generateChilexpressOtAdmin(orderId: string) {
       const quote = await calculateShippingCost({
         destination: { commune: address.commune, regionCode: address.region },
         quantity: totalQuantity,
-        declaredWorth: Math.max(config.declaredWorth, order.subtotal),
+        declaredWorth: resolveDeclaredWorth(order.subtotal, config.declaredWorth),
       });
 
       if (!quote.success) {
@@ -296,98 +303,180 @@ export async function generateChilexpressOtAdmin(orderId: string) {
       };
     }
 
-    const shipment = await createShipment(
-      {
-        orderNumber: order.orderNumber,
-        serviceTypeCode,
-        originCoverageCode,
-        destinationCoverageCode,
-        package: {
-          weightKg: packageWeightKg!,
-          heightCm: packageHeightCm!,
-          widthCm: packageWidthCm!,
-          lengthCm: packageLengthCm!,
-        },
-        declaredWorth: Math.max(config.declaredWorth, order.subtotal),
-        labelType: 2,
-        recipient: {
-          name: `${customer.firstName} ${customer.lastName}`.trim(),
-          email: customer.email,
-          phone: customer.phone,
-        },
-        address: {
-          street: address.street,
-          number: address.number,
-          apartment: address.apartment,
-          commune: address.commune,
-          observation: address.deliveryInstructions,
-        },
-        sender: {
-          name: config.senderName,
-          email: config.senderEmail,
-          phone: config.senderPhone,
-          street: config.originStreet,
-          number: config.originStreetNumber,
-          apartment: config.originSupplement,
-          commune: config.originCommune,
-        },
+    const shipmentRequest = {
+      orderNumber: order.orderNumber,
+      serviceTypeCode,
+      originCoverageCode,
+      destinationCoverageCode,
+      package: {
+        weightKg: packageWeightKg!,
+        heightCm: packageHeightCm!,
+        widthCm: packageWidthCm!,
+        lengthCm: packageLengthCm!,
       },
-      { productType: config.productType, declaredContent: config.contentType },
+      declaredWorth: resolveDeclaredWorth(order.subtotal, config.declaredWorth),
+      labelType: 2 as const,
+      recipient: {
+        name: `${customer.firstName} ${customer.lastName}`.trim(),
+        email: customer.email,
+        phone: customer.phone,
+      },
+      address: {
+        street: address.street,
+        number: address.number,
+        apartment: address.apartment,
+        commune: address.commune,
+        observation: address.deliveryInstructions,
+      },
+      sender: {
+        name: config.senderName,
+        email: config.senderEmail,
+        phone: config.senderPhone,
+        street: config.originStreet,
+        number: config.originStreetNumber,
+        apartment: config.originSupplement,
+        commune: config.originCommune,
+      },
+    };
+
+    const log = (event: string, details: Record<string, unknown>) => {
+      const logger = event === "lock_busy" || event === "adopted_existing_ot" ? console.warn : console.error;
+      // Solo numero de pedido + datos del error ya sanitizados: nunca payload, cabeceras ni datos del cliente.
+      logger("[chilexpress:ot]", event, { orderNumber: order.orderNumber, ...details });
+    };
+
+    // Todo ocurre dentro de una transaccion que sostiene un candado por pedido: dos solicitudes
+    // simultaneas no pueden crear dos OT (la segunda recibe "generation_in_progress").
+    // El intento ('creating') se escribe con la conexion `db` (autocommit, fuera de la transaccion del
+    // candado) y ANTES de llamar a Chilexpress: asi sobrevive aunque la transaccion o el proceso fallen.
+    const setAttempt = async (status: "creating" | "uncertain" | null) => {
+      await db
+        .update(orders)
+        .set({
+          chilexpressOtAttemptStatus: status,
+          chilexpressOtAttemptedAt: status === null ? null : new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(orders.id, order.id));
+    };
+
+    const outcome = await db.transaction(async (tx) =>
+      runGuardedOtCreation({
+        tryAcquireLock: async () => {
+          const rows = (await tx.execute(
+            sql`select pg_try_advisory_xact_lock(hashtextextended(${`chilexpress-ot:${order.id}`}, 0)) as locked`,
+          )) as unknown as Array<{ locked: boolean }>;
+          return rows[0]?.locked === true;
+        },
+        loadState: async () => {
+          const [fresh] = await tx
+            .select({ ot: orders.chilexpressTransportOrderNumber, attempt: orders.chilexpressOtAttemptStatus })
+            .from(orders)
+            .where(eq(orders.id, order.id))
+            .limit(1);
+          const attempt = fresh?.attempt === "creating" || fresh?.attempt === "uncertain" ? fresh.attempt : null;
+          return { transportOrderNumber: fresh?.ot ?? null, attemptStatus: attempt };
+        },
+        markIntent: async () => {
+          await setAttempt("creating");
+          intentWritten = true;
+        },
+        clearIntent: () => setAttempt(null),
+        markUncertain: async () => setAttempt("uncertain"),
+        lookupExisting: () => findTransportOrderByReference(order.orderNumber),
+        recoverExisting: (transportOrderNumber) => reprintLabel(transportOrderNumber, 2),
+        create: () => createShipment(shipmentRequest, { productType: config.productType, declaredContent: config.contentType }),
+        log,
+        persist: async (shipment) => {
+          if (!shipment.transportOrderNumber) {
+            throw new Error("La respuesta no trae numero de OT.");
+          }
+
+          // No se guarda el base64/data URI completo en `orders`: se decodifica y
+          // sube al bucket privado, y solo el path queda en chilexpress_label_url.
+          let chilexpressLabelUrl: string | null = null;
+          if (shipment.labelData) {
+            try {
+              const stored = await storeChilexpressLabel({
+                orderNumber: order.orderNumber,
+                transportOrderNumber: shipment.transportOrderNumber,
+                labelData: shipment.labelData,
+              });
+              chilexpressLabelUrl = stored?.path ?? null;
+            } catch (error) {
+              // La OT ya se genero en Chilexpress y no se puede deshacer: no se
+              // bloquea el despacho si falla solo el guardado de la etiqueta. Se
+              // guarda sin etiqueta y se puede recuperar con "Recuperar / reimprimir etiqueta".
+              log("label_storage_failed", { ...describeChilexpressError(error), transportOrderNumber: shipment.transportOrderNumber });
+            }
+          }
+
+          const [updated] = await tx
+            .update(orders)
+            .set({
+              chilexpressTransportOrderNumber: shipment.transportOrderNumber,
+              chilexpressLabelUrl,
+              chilexpressCertificateNumber: shipment.certificateNumber,
+              chilexpressServiceTypeCode: serviceTypeCode,
+              chilexpressServiceDescription: shipment.serviceDescription ?? serviceDescription,
+              chilexpressOriginCoverageCode: originCoverageCode,
+              chilexpressDestinationCoverageCode: destinationCoverageCode,
+              chilexpressOtAttemptStatus: null,
+              chilexpressOtAttemptedAt: null,
+              // Generar la OT y su etiqueta NO es despachar: el pedido queda en "preparando" (con OT y
+              // etiqueta disponibles) hasta que la administradora entregue el paquete a Chilexpress y lo
+              // marque como enviado. shippingCost NO se toca: es la tarifa que el cliente ya pago.
+              status: "preparing",
+              updatedAt: new Date(),
+            })
+            .where(eq(orders.id, order.id))
+            .returning({
+              id: orders.id,
+              status: orders.status,
+              chilexpressTransportOrderNumber: orders.chilexpressTransportOrderNumber,
+              chilexpressLabelUrl: orders.chilexpressLabelUrl,
+              shippingCost: orders.shippingCost,
+            });
+
+          return updated;
+        },
+      }),
     );
 
-    if (!shipment.transportOrderNumber) {
-      return { success: false as const, code: "shipment_failed", message: "Chilexpress no devolvió número de OT." };
+    if (!outcome.success) {
+      return { success: false as const, code: outcome.code, message: outcome.message };
     }
 
-    // No se guarda el base64/data URI completo en `orders`: se decodifica y
-    // sube al bucket privado, y solo el path queda en chilexpress_label_url.
-    let chilexpressLabelUrl: string | null = null;
-    if (shipment.labelData) {
-      try {
-        const stored = await storeChilexpressLabel({
-          orderNumber: order.orderNumber,
-          transportOrderNumber: shipment.transportOrderNumber,
-          labelData: shipment.labelData,
-        });
-        chilexpressLabelUrl = stored?.path ?? null;
-      } catch (error) {
-        // La OT ya se genero en Chilexpress y no se puede deshacer: no se
-        // bloquea el despacho si falla solo el guardado de la etiqueta. Se
-        // guarda sin etiqueta y queda registrado en el log del servidor.
-        console.error("No se pudo guardar la etiqueta Chilexpress en Storage", error);
-      }
-    }
-
-    const [updated] = await db
-      .update(orders)
-      .set({
-        chilexpressTransportOrderNumber: shipment.transportOrderNumber,
-        chilexpressLabelUrl,
-        chilexpressServiceTypeCode: serviceTypeCode,
-        chilexpressServiceDescription: shipment.serviceDescription ?? serviceDescription,
-        chilexpressOriginCoverageCode: originCoverageCode,
-        chilexpressDestinationCoverageCode: destinationCoverageCode,
-        // Generar el ticket es el momento en que el paquete sale de la tienda:
-        // el pedido pasa directo a "enviado", sin paso manual intermedio.
-        // shippingCost NO se toca aca: es la tarifa que el cliente ya pago.
-        status: "shipped",
-        updatedAt: new Date(),
-      })
-      .where(eq(orders.id, order.id))
-      .returning({
-        id: orders.id,
-        status: orders.status,
-        chilexpressTransportOrderNumber: orders.chilexpressTransportOrderNumber,
-        chilexpressLabelUrl: orders.chilexpressLabelUrl,
-        shippingCost: orders.shippingCost,
-      });
-
-    return { success: true as const, data: updated };
+    return { success: true as const, data: outcome.data };
   } catch (error) {
+    console.error("[chilexpress:ot] unexpected", { orderNumber: order.orderNumber, intentWritten, ...describeChilexpressError(error) });
+
+    // Falla DESPUES de dejar constancia del intento (p. ej. el commit de la transaccion): la OT pudo haberse
+    // creado en Chilexpress. Se deja el intento como 'uncertain' (mejor esfuerzo) y se avisa; un reintento
+    // reconcilia por referencia en vez de duplicar.
+    if (intentWritten) {
+      try {
+        await db
+          .update(orders)
+          .set({ chilexpressOtAttemptStatus: "uncertain", chilexpressOtAttemptedAt: new Date(), updatedAt: new Date() })
+          .where(eq(orders.id, order.id));
+      } catch (markError) {
+        console.error("[chilexpress:ot] no se pudo marcar incierto", { orderNumber: order.orderNumber, ...describeChilexpressError(markError) });
+      }
+
+      return {
+        success: false as const,
+        code: "ot_uncertain",
+        message:
+          "Hubo un error interno despues de contactar a Chilexpress: la OT pudo haberse creado. NO reintentes a ciegas: revisa el pedido en el Portal Empresa (referencia = numero de pedido). El pedido quedo bloqueado para evitar una OT duplicada.",
+      };
+    }
+
+    // Falla antes de contactar a Chilexpress: se devuelve un mensaje generico (nunca el texto interno).
     return {
       success: false as const,
       code: "chilexpress_unavailable",
-      message: error instanceof Error ? error.message : "Chilexpress no respondió correctamente.",
+      message: "No se pudo generar la etiqueta por un error interno. Revisa los logs del servidor.",
     };
   }
 }
@@ -461,7 +550,17 @@ export async function reprintChilexpressLabelAdmin(orderId: string) {
   } catch (error) {
     // Info tecnica solo al log del servidor — nunca se expone la API key ni
     // detalles internos al Admin. No se toca la OT ni el pedido.
-    console.error("reprintChilexpressLabelAdmin: fallo la reimpresion en Chilexpress", error);
+    console.error("[chilexpress:reprint] fallo", { orderNumber: order.orderNumber, ...describeChilexpressError(error) });
+
+    // Chilexpress solo reimprime mientras la OT esta en "Pre-Recepcion" (antes de recibir el paquete).
+    if (error instanceof ChilexpressApiError && error.kind === "rejected") {
+      return {
+        success: false as const,
+        code: "chilexpress_rejected",
+        message: `Chilexpress rechazó la reimpresión. Solo se puede reimprimir una etiqueta mientras la OT está en Pre-Recepción (antes de que Chilexpress reciba el paquete). ${error.message}`,
+      };
+    }
+
     return {
       success: false as const,
       code: "chilexpress_unavailable",
@@ -509,6 +608,163 @@ export async function reprintChilexpressLabelAdmin(orderId: string) {
       success: false as const,
       code: "storage_failed",
       message: "Se obtuvo la etiqueta pero no se pudo guardar. Puedes intentar nuevamente.",
+    };
+  }
+}
+
+/**
+ * Registra una OT generada FUERA de la integracion (Portal Empresa o sucursal), p. ej. cuando la etiqueta
+ * automatica fallo y el pedido se despacho a mano. Guarda el numero de OT, pasa el pedido a "enviado" (el
+ * paquete ya fue entregado a Chilexpress) y manda al cliente el correo con su numero de seguimiento.
+ * Sirve para pedidos "paid", "preparing" o ya "shipped" que aun no tienen OT (p. ej. se marcaron enviados a
+ * mano antes de conocer el numero). NO llama a Chilexpress. Usa el mismo candado que generar OT y limpia
+ * cualquier intento sin resolver. El correo no se duplica: ver notifyOrderShipped (reserva atomica).
+ */
+export async function registerManualTransportOrderAdmin(orderId: string, rawTransportOrderNumber: string) {
+  const transportOrderNumber = parseManualTransportOrderNumber(rawTransportOrderNumber);
+  if (!transportOrderNumber) {
+    return {
+      success: false as const,
+      code: "invalid_transport_order",
+      message: "El numero de OT debe tener solo digitos (por ejemplo 712678942102) y no puede ser 0.",
+    };
+  }
+
+  try {
+    const result = await db.transaction(async (tx) => {
+      const rows = (await tx.execute(
+        sql`select pg_try_advisory_xact_lock(hashtextextended(${`chilexpress-ot:${orderId}`}, 0)) as locked`,
+      )) as unknown as Array<{ locked: boolean }>;
+      if (rows[0]?.locked !== true) {
+        return { success: false as const, code: "generation_in_progress", message: "Hay una operacion de etiqueta en curso para este pedido. Espera unos segundos." };
+      }
+
+      const [order] = await tx
+        .select({
+          id: orders.id,
+          status: orders.status,
+          deliveryMethod: orders.deliveryMethod,
+          ot: orders.chilexpressTransportOrderNumber,
+          notes: orders.adminNotes,
+        })
+        .from(orders)
+        .where(eq(orders.id, orderId))
+        .limit(1);
+
+      if (!order) return { success: false as const, code: "order_not_found", message: "Pedido no encontrado." };
+      if (order.deliveryMethod !== "shipping") return { success: false as const, code: "invalid_delivery", message: "Solo pedidos con despacho pueden registrar una OT." };
+      if (!["paid", "preparing", "shipped"].includes(order.status)) return { success: false as const, code: "invalid_status", message: "Solo pedidos pagados, en preparacion o enviados (sin OT) pueden registrar una OT manual." };
+      if (order.ot) return { success: false as const, code: "already_exists", message: "Este pedido ya tiene OT Chilexpress." };
+
+      const stamp = new Date().toLocaleDateString("es-CL", { timeZone: "America/Santiago" });
+      const note = `Despacho manual en Chilexpress (sin integracion). OT ${transportOrderNumber}, registrada el ${stamp}.`;
+
+      const [updated] = await tx
+        .update(orders)
+        .set({
+          chilexpressTransportOrderNumber: transportOrderNumber,
+          adminNotes: order.notes ? `${order.notes}\n${note}` : note,
+          chilexpressOtAttemptStatus: null,
+          chilexpressOtAttemptedAt: null,
+          status: "shipped",
+          updatedAt: new Date(),
+        })
+        .where(eq(orders.id, order.id))
+        .returning({
+          id: orders.id,
+          status: orders.status,
+          chilexpressTransportOrderNumber: orders.chilexpressTransportOrderNumber,
+          chilexpressLabelUrl: orders.chilexpressLabelUrl,
+          shippingCost: orders.shippingCost,
+        });
+
+      return { success: true as const, data: updated };
+    });
+
+    // Fuera de la transaccion (ya confirmada): aviso al cliente, sin duplicados y sin revertir nada si falla.
+    if (result.success) {
+      await notifyOrderShipped(orderId);
+    }
+
+    return result;
+  } catch (error) {
+    console.error("[chilexpress:manual-ot] unexpected", describeChilexpressError(error));
+    return { success: false as const, code: "internal_error", message: "No se pudo registrar la OT. Revisa los logs del servidor." };
+  }
+}
+
+/**
+ * "Permitir reintentar": la administradora confirma (tras revisar el Portal Empresa) que NO existe una OT
+ * para el intento sin resolver. Solo borra la marca; no llama a Chilexpress. Si la OT si existe, debe usarse
+ * "Registrar OT" en su lugar.
+ */
+export async function discardOtAttemptAdmin(orderId: string) {
+  try {
+    return await db.transaction(async (tx) => {
+      const rows = (await tx.execute(
+        sql`select pg_try_advisory_xact_lock(hashtextextended(${`chilexpress-ot:${orderId}`}, 0)) as locked`,
+      )) as unknown as Array<{ locked: boolean }>;
+      if (rows[0]?.locked !== true) {
+        return { success: false as const, code: "generation_in_progress", message: "Hay una operacion de etiqueta en curso para este pedido. Espera unos segundos." };
+      }
+
+      const [order] = await tx
+        .select({ ot: orders.chilexpressTransportOrderNumber, attempt: orders.chilexpressOtAttemptStatus })
+        .from(orders)
+        .where(eq(orders.id, orderId))
+        .limit(1);
+
+      if (!order) return { success: false as const, code: "order_not_found", message: "Pedido no encontrado." };
+      if (order.ot) return { success: false as const, code: "already_exists", message: "Este pedido ya tiene OT Chilexpress." };
+      if (!order.attempt) return { success: false as const, code: "no_attempt", message: "Este pedido no tiene un intento pendiente." };
+
+      await tx
+        .update(orders)
+        .set({ chilexpressOtAttemptStatus: null, chilexpressOtAttemptedAt: null, updatedAt: new Date() })
+        .where(eq(orders.id, orderId));
+
+      return { success: true as const, data: { id: orderId } };
+    });
+  } catch (error) {
+    console.error("[chilexpress:discard-attempt] unexpected", describeChilexpressError(error));
+    return { success: false as const, code: "internal_error", message: "No se pudo limpiar el intento. Revisa los logs del servidor." };
+  }
+}
+
+/**
+ * Consulta individual del estado de un envio (POST /tracking de Chilexpress) para una OT YA guardada en el
+ * pedido. Solo lectura y sin depender de webhooks: se consulta cuando la administradora lo pide. El numero
+ * de OT sale siempre de nuestra base, nunca del navegador. No modifica el pedido.
+ */
+export async function getShipmentTrackingAdmin(orderId: string) {
+  const [order] = await db
+    .select({ orderNumber: orders.orderNumber, ot: orders.chilexpressTransportOrderNumber })
+    .from(orders)
+    .where(eq(orders.id, orderId))
+    .limit(1);
+
+  if (!order) return { success: false as const, code: "order_not_found", message: "Pedido no encontrado." };
+  if (!order.ot) return { success: false as const, code: "no_transport_order", message: "Este pedido todavia no tiene una OT Chilexpress." };
+
+  try {
+    const tracking = await getTransportOrderTracking(order.ot, { includeEvents: true });
+
+    if (!tracking.found) {
+      // -41 = "no disponible para consultar": normal poco despues de crear la OT o si Chilexpress aun no la procesa.
+      return {
+        success: false as const,
+        code: "tracking_unavailable",
+        message: "Chilexpress aun no tiene informacion de seguimiento para esta OT. Si acabas de crearla, intenta de nuevo en un rato.",
+      };
+    }
+
+    return { success: true as const, data: tracking };
+  } catch (error) {
+    console.error("[chilexpress:tracking] fallo", { orderNumber: order.orderNumber, ...describeChilexpressError(error) });
+    return {
+      success: false as const,
+      code: "chilexpress_unavailable",
+      message: "No se pudo consultar a Chilexpress en este momento. Puedes intentar nuevamente.",
     };
   }
 }

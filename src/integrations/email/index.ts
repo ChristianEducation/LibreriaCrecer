@@ -76,26 +76,43 @@ export async function sendPaymentAlertEmail(params: PaymentAlertEmailProps): Pro
   }
 }
 
-export async function sendOrderShippedEmail(params: OrderShippedEmailProps & { toEmail: string }): Promise<void> {
+/**
+ * Devuelve true SOLO si Resend acepto el correo. false = no se envio (sin API key o error), para que el
+ * llamador pueda liberar su reserva y reintentar. `idempotencyKey` hace que Resend ignore un segundo
+ * envio con la misma clave (segunda barrera contra duplicados, ademas de la reserva en la base).
+ */
+export async function sendOrderShippedEmail(
+  params: OrderShippedEmailProps & { toEmail: string; idempotencyKey?: string },
+): Promise<boolean> {
   if (!emailConfig.apiKey) {
     console.warn("sendOrderShippedEmail: RESEND_API_KEY no configurada. Saltando envío.");
-    return;
+    return false;
   }
 
   try {
     const html = buildOrderShippedEmail(params);
-    
-    await resend.emails.send({
-      from: `${emailConfig.fromName} <${emailConfig.fromAddress}>`,
-      to: params.toEmail,
-      subject: `Tu pedido ${params.orderNumber} está en camino`,
-      html,
-    });
-    
-    console.log(`[Email] Notificación de despacho ${params.orderNumber} enviada exitosamente a ${params.toEmail}`);
+
+    const { error } = await resend.emails.send(
+      {
+        from: `${emailConfig.fromName} <${emailConfig.fromAddress}>`,
+        to: params.toEmail,
+        subject: `Tu pedido ${params.orderNumber} está en camino`,
+        html,
+      },
+      params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : undefined,
+    );
+
+    if (error) {
+      console.error(`[Email] Resend rechazó la notificación de despacho ${params.orderNumber}:`, error.message);
+      return false;
+    }
+
+    console.warn(`[Email] Notificación de despacho ${params.orderNumber} enviada`);
+    return true;
   } catch (error) {
     console.error(`[Email] Error enviando notificación de despacho ${params.orderNumber}:`, error);
     // Best-effort: no relanzar el error
+    return false;
   }
 }
 

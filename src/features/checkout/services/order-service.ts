@@ -12,18 +12,17 @@ import type {
   ServiceResult,
 } from "../types";
 import { validateCoupon } from "./coupon-service";
-import { calculateShippingCost } from "./shipping-service";
+import { notifyOrderShipped } from "./shipment-notification-service";
+import { buildQuoteSnapshot, calculateShippingCost } from "./shipping-service";
 import { checkProductsAvailability, validateStock } from "./stock-service";
 
 const MAX_ORDER_NUMBER_ATTEMPTS = 3;
 type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type DbExecutor = typeof db | DbTx;
 
-// "preparing" quedo obsoleto: despacho pasa directo de "paid" a "shipped"
-// (al generar el ticket Chilexpress) y retiro en tienda pasa directo de
-// "paid" a "delivered" (al entregar el libro en persona). Se conserva como
-// origen valido solo como red de seguridad para pedidos historicos que
-// hayan quedado en ese estado.
+// Despacho: "paid" -> (al generar la OT y su etiqueta) "preparing" -> (al entregar el paquete a
+// Chilexpress, lo marca la administradora) "shipped". Tambien se puede pasar de "paid" a "shipped"
+// directo (despacho hecho a mano). Retiro en tienda: "paid" -> "delivered".
 const VALID_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   pending: ["paid", "cancelled"],
   paid: ["shipped", "delivered", "cancelled"],
@@ -303,6 +302,7 @@ export async function createOrder(data: CreateOrderInput): Promise<ServiceResult
         let chilexpressPackageWidthCm: number | null = null;
         let chilexpressPackageLengthCm: number | null = null;
         let chilexpressPackageId: string | null = null;
+        let quoteSnapshot: ReturnType<typeof buildQuoteSnapshot> | null = null;
 
         if (data.deliveryMethod === "shipping" && data.address) {
           const totalItemQuantity = normalizedItems.reduce((sum, item) => sum + item.quantity, 0);
@@ -340,6 +340,8 @@ export async function createOrder(data: CreateOrderInput): Promise<ServiceResult
           chilexpressPackageWidthCm = shippingQuote.data.package.widthCm;
           chilexpressPackageLengthCm = shippingQuote.data.package.lengthCm;
           chilexpressPackageId = shippingQuote.data.package.packageId;
+          // Trazabilidad: lo que dijo Chilexpress al cotizar, congelado junto al pedido.
+          quoteSnapshot = buildQuoteSnapshot(shippingQuote.data);
         }
 
         const total = Math.max(0, subtotal - discountAmount + shippingCost);
@@ -366,6 +368,7 @@ export async function createOrder(data: CreateOrderInput): Promise<ServiceResult
             chilexpressPackageWidthCm,
             chilexpressPackageLengthCm,
             chilexpressPackageId,
+            ...(quoteSnapshot ?? {}),
           })
           .returning({
             id: orders.id,
@@ -535,6 +538,13 @@ export async function updateOrderStatus(
         id: orders.id,
         status: orders.status,
       });
+
+    // Pedido de despacho que pasa a "enviado": aviso al cliente con su numero de seguimiento. Mejor esfuerzo
+    // y sin duplicados (reserva atomica en la base): un problema de correo nunca revierte el cambio de estado.
+    // Si aun no tiene OT, no se envia nada; al registrar la OT el correo sale completo.
+    if (status === "shipped" && currentOrder.deliveryMethod === "shipping") {
+      await notifyOrderShipped(orderId);
+    }
 
     return {
       success: true,

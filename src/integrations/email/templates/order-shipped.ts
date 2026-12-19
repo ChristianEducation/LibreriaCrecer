@@ -3,13 +3,33 @@ export type OrderShippedEmailProps = {
   customerName: string;
   chilexpressTransportOrderNumber: string | null;
   chilexpressLabelUrl?: string | null;
+  /** Pagina oficial de seguimiento de Chilexpress (donde se ingresa el numero de OT). */
+  trackingUrl?: string;
 };
 
+/** El nombre y el numero de pedido vienen de datos ingresados por el cliente: se escapan para el HTML. */
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export const CHILEXPRESS_TRACKING_PAGE_URL = "https://www.chilexpress.cl/estado-envio-paquete-courier";
+
 export function buildOrderShippedEmail({
-  orderNumber,
-  customerName,
-  chilexpressTransportOrderNumber,
+  orderNumber: rawOrderNumber,
+  customerName: rawCustomerName,
+  chilexpressTransportOrderNumber: rawTransportOrderNumber,
+  trackingUrl = CHILEXPRESS_TRACKING_PAGE_URL,
 }: OrderShippedEmailProps): string {
+  const orderNumber = escapeHtml(rawOrderNumber);
+  const customerName = escapeHtml(rawCustomerName);
+  const chilexpressTransportOrderNumber = rawTransportOrderNumber ? escapeHtml(rawTransportOrderNumber) : null;
+  const safeTrackingUrl = escapeHtml(trackingUrl);
+
   return `
     <!DOCTYPE html>
     <html lang="es">
@@ -51,8 +71,14 @@ export function buildOrderShippedEmail({
                       ${chilexpressTransportOrderNumber}
                     </p>
                   </div>
-                  <p style="margin: 0 0 20px 0; font-size: 14px; line-height: 1.6; color: #6b5a04; text-align: center;">
-                    Puedes rastrear el estado de tu envío ingresando este número en el sitio web oficial de <a href="https://www.chilexpress.cl/" style="color: #c8a830; text-decoration: none; font-weight: bold;">Chilexpress</a>.
+                  <p style="margin: 0 0 16px 0; font-size: 14px; line-height: 1.6; color: #6b5a04; text-align: center;">
+                    Para ver el estado de tu envío, ingresa este número en la página de seguimiento de Chilexpress:
+                  </p>
+                  <p style="margin: 0 0 20px 0; text-align: center;">
+                    <a href="${safeTrackingUrl}" style="display: inline-block; background-color: #736002; color: #faf9f4; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-size: 14px; font-weight: bold;">Seguir mi envío en Chilexpress</a>
+                  </p>
+                  <p style="margin: 0 0 20px 0; font-size: 12px; line-height: 1.6; color: #8a7830; text-align: center;">
+                    Si el botón no abre, copia este enlace: ${safeTrackingUrl}
                   </p>
                   ` : `
                   <p style="margin: 0 0 20px 0; font-size: 14px; line-height: 1.6; color: #6b5a04;">

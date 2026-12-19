@@ -78,11 +78,45 @@ export type ChilexpressShipmentRequest = {
 
 export type ChilexpressShipmentResponse = {
   transportOrderNumber: string | null;
+  /** data.header.certificateNumber: certificado (agrupacion de OT) que Chilexpress crea al generar el envio. */
+  certificateNumber: string | null;
   reference: string | null;
   serviceDescription: string | null;
+  /** statusCode general de la respuesta (0 = exito segun el contrato). null si no vino. */
+  apiStatusCode: number | null;
+  /** statusCode del detalle (por bulto). null si no vino. */
+  detailStatusCode: number | null;
+  /** data.header.countOfGeneratedOrders. null si no vino. */
+  generatedOrders: number | null;
+  /** Cantidad de elementos en data.detail. */
+  detailCount: number;
   /** Base64 crudo de label.labelData (labelType=2 => imagen binaria). null si Chilexpress no devolvió etiqueta. */
   labelData: string | null;
   /** Mime type detectado por el contenido: image/jpeg, image/png, application/pdf u octet-stream. */
   labelMimeType: string | null;
   raw: unknown;
 };
+
+export type ChilexpressTrackingEvent = {
+  dateTime: string | null;
+  description: string;
+  location: string | null;
+  motive: string | null;
+  clientDescription: string | null;
+};
+
+/** Resultado de POST /tracking (consulta individual). `found: false` NO prueba que la OT no exista (ver client.ts). */
+export type ChilexpressTrackingResult =
+  | {
+      found: true;
+      transportOrderNumber: string;
+      certificateNumber: string | null;
+      reference: string | null;
+      status: string | null;
+      service: string | null;
+      locationStatus: string | null;
+      /** Mas reciente primero. Vacio si Chilexpress aun no registra eventos (p. ej. "EN PRE-RECEPCION"). */
+      events: ChilexpressTrackingEvent[];
+      delivery: { receptorName: string | null; deliveredAt: string | null } | null;
+    }
+  | { found: false; apiStatusCode: number | null; description: string | null };

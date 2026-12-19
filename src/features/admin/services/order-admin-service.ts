@@ -20,10 +20,9 @@ type GetOrdersAdminParams = {
   includePending?: boolean;
 };
 
-// "preparing" ya no se usa: despacho pasa directo de "paid" a "shipped"
-// (al generar el ticket Chilexpress) y retiro pasa directo de "paid" a
-// "delivered" (al entregar el libro). Se conserva como origen valido solo
-// como red de seguridad por si un pedido historico quedo en ese estado.
+// Despacho: "paid" -> "preparing" (al generar la OT y su etiqueta) -> "shipped" (al entregar el paquete a
+// Chilexpress, lo marca la administradora). "paid" -> "shipped" directo sirve para despachos hechos a mano.
+// Retiro en tienda: "paid" -> "delivered".
 function getAllowedTransitions(status: OrderStatus, deliveryMethod: DeliveryMethod): OrderStatus[] {
   switch (status) {
     case "pending":
@@ -31,7 +30,7 @@ function getAllowedTransitions(status: OrderStatus, deliveryMethod: DeliveryMeth
     case "paid":
       return deliveryMethod === "pickup" ? ["delivered", "cancelled"] : ["shipped", "cancelled"];
     case "preparing":
-      return ["shipped", "delivered", "cancelled"];
+      return deliveryMethod === "pickup" ? ["delivered", "cancelled"] : ["shipped", "cancelled"];
     default:
       return [];
   }
@@ -151,6 +150,18 @@ export async function getOrderDetailAdmin(orderId: string) {
       chilexpressDestinationCoverageCode: orders.chilexpressDestinationCoverageCode,
       chilexpressTransportOrderNumber: orders.chilexpressTransportOrderNumber,
       chilexpressLabelUrl: orders.chilexpressLabelUrl,
+      chilexpressCertificateNumber: orders.chilexpressCertificateNumber,
+      chilexpressOtAttemptStatus: orders.chilexpressOtAttemptStatus,
+      chilexpressQuoteServiceValue: orders.chilexpressQuoteServiceValue,
+      chilexpressQuoteServiceValueDiscount: orders.chilexpressQuoteServiceValueDiscount,
+      chilexpressQuoteEffectiveValue: orders.chilexpressQuoteEffectiveValue,
+      chilexpressQuoteDeclaredWorth: orders.chilexpressQuoteDeclaredWorth,
+      chilexpressQuotedAt: orders.chilexpressQuotedAt,
+      chilexpressPackageWeightGrams: orders.chilexpressPackageWeightGrams,
+      chilexpressPackageHeightCm: orders.chilexpressPackageHeightCm,
+      chilexpressPackageWidthCm: orders.chilexpressPackageWidthCm,
+      chilexpressPackageLengthCm: orders.chilexpressPackageLengthCm,
+      shippedEmailSentAt: orders.shippedEmailSentAt,
       adminNotes: orders.adminNotes,
       couponId: orders.couponId,
       createdAt: orders.createdAt,

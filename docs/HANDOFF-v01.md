@@ -6,6 +6,8 @@
 
 ## CHILEXPRESS — ESTADO PRODUCCIÓN (22 ago 2026) — FUENTE DE VERDAD ACTUAL
 
+> **ACTUALIZACIÓN 1-dic-2026:** hubo cambios importantes posteriores (etiqueta ≠ despacho, correo de despacho, trazabilidad de cotización, seguimiento, anti-duplicado, sin RUT marketplace/seller). Ver `docs/INFORME-CHILEXPRESS-2026-12-01.md`, que prevalece sobre lo que sigue en esta sección donde haya diferencias. Esos cambios estaban en localhost, sin desplegar, al escribir esta nota.
+
 > Esta sección reemplaza todo lo dicho sobre Chilexpress más abajo en este documento (Feature 3B, checklists, notas de env). Se deja el resto del historial sin tocar como registro, pero no es confiable para el estado de Chilexpress — usar solo esta sección.
 
 **Resumen:** la integración Chilexpress está **implementada y validada hasta producción** para Coberturas y Cotizador Empresa. El código está terminado. La única fase que falta es generar la primera OT real (**Fase 7**, requiere autorización explícita de la clienta/dueño del proyecto — no ejecutarla de oficio).

@@ -9,6 +9,14 @@ import { ORDER_STATUS_LABELS } from "@/features/admin/constants";
 import { useToast } from "@/shared/hooks";
 import { formatCLP, formatDate } from "@/shared/utils";
 
+type TrackingInfo = {
+  status: string | null;
+  locationStatus: string | null;
+  service: string | null;
+  events: Array<{ dateTime: string | null; description: string; location: string | null; clientDescription: string | null }>;
+  delivery: { receptorName: string | null; deliveredAt: string | null } | null;
+};
+
 type OrderDetail = {
   id: string;
   orderNumber: string;
@@ -26,6 +34,18 @@ type OrderDetail = {
   chilexpressDestinationCoverageCode: string | null;
   chilexpressTransportOrderNumber: string | null;
   chilexpressLabelUrl: string | null;
+  chilexpressCertificateNumber: string | null;
+  chilexpressOtAttemptStatus: "creating" | "uncertain" | null;
+  chilexpressQuoteServiceValue: number | null;
+  chilexpressQuoteServiceValueDiscount: number | null;
+  chilexpressQuoteEffectiveValue: number | null;
+  chilexpressQuoteDeclaredWorth: number | null;
+  chilexpressQuotedAt: string | null;
+  chilexpressPackageWeightGrams: number | null;
+  chilexpressPackageHeightCm: number | null;
+  chilexpressPackageWidthCm: number | null;
+  chilexpressPackageLengthCm: number | null;
+  shippedEmailSentAt: string | null;
   adminNotes: string | null;
   createdAt: string;
   customer: {
@@ -70,6 +90,12 @@ export default function AdminPedidoDetallePage() {
   const [loadingLabel, setLoadingLabel] = useState(false);
   const [reprintingLabel, setReprintingLabel] = useState(false);
   const [shippingError, setShippingError] = useState<string | null>(null);
+  const [markingShipped, setMarkingShipped] = useState(false);
+  const [discardingAttempt, setDiscardingAttempt] = useState(false);
+  const [loadingTracking, setLoadingTracking] = useState(false);
+  const [tracking, setTracking] = useState<TrackingInfo | null>(null);
+  const [manualOt, setManualOt] = useState("");
+  const [registeringManualOt, setRegisteringManualOt] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -206,7 +232,7 @@ export default function AdminPedidoDetallePage() {
             }
           : current,
       );
-      toast({ message: "Etiqueta Chilexpress generada — pedido marcado como enviado." });
+      toast({ message: "Etiqueta generada. El pedido queda en Preparando hasta que lo marques como enviado." });
       router.refresh();
     } catch {
       const message = "Chilexpress no respondió correctamente.";
@@ -214,6 +240,160 @@ export default function AdminPedidoDetallePage() {
       toast({ message, variant: "error" });
     } finally {
       setGeneratingOt(false);
+    }
+  }
+
+  // La administradora entrego fisicamente el paquete a Chilexpress: pasa a "enviado" y el cliente recibe su
+  // numero de seguimiento (una sola vez, ver notifyOrderShipped).
+  async function handleMarkShipped() {
+    if (!order) return;
+
+    const confirmed = window.confirm(
+      "¿Ya entregaste el paquete a Chilexpress? Se marcará como enviado y se avisará al cliente por correo con su número de seguimiento.",
+    );
+    if (!confirmed) return;
+
+    setMarkingShipped(true);
+    setShippingError(null);
+
+    try {
+      const response = await fetch(`/api/admin/pedidos/${order.id}/estado`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "shipped", adminNotes: notes }),
+      });
+      const payload = (await response.json().catch(() => null)) as { data?: OrderDetail; message?: string } | null;
+
+      if (!response.ok || !payload?.data) {
+        const message = payload?.message ?? "No se pudo marcar como enviado.";
+        setShippingError(message);
+        toast({ message, variant: "error" });
+        return;
+      }
+
+      setOrder(payload.data);
+      toast({ message: "Pedido marcado como enviado. Se avisó al cliente." });
+      router.refresh();
+    } catch {
+      const message = "Error de red. Recarga el pedido y revisa su estado.";
+      setShippingError(message);
+      toast({ message, variant: "error" });
+    } finally {
+      setMarkingShipped(false);
+    }
+  }
+
+  // "Permitir reintentar": confirma que NO existe OT para un intento sin resolver. No llama a Chilexpress.
+  async function handleDiscardAttempt() {
+    if (!order) return;
+
+    const confirmed = window.confirm(
+      "¿Confirmas que revisaste el Portal Empresa de Chilexpress y que NO existe una OT para este pedido? Si existe, usa \"Registrar OT\". Si te equivocas se podría crear un envío duplicado y cobrado dos veces.",
+    );
+    if (!confirmed) return;
+
+    setDiscardingAttempt(true);
+    setShippingError(null);
+
+    try {
+      const response = await fetch(`/api/admin/pedidos/${order.id}/descartar-intento`, { method: "POST" });
+      const payload = (await response.json().catch(() => null)) as { message?: string } | null;
+
+      if (!response.ok) {
+        const message = payload?.message ?? "No se pudo limpiar el intento.";
+        setShippingError(message);
+        toast({ message, variant: "error" });
+        return;
+      }
+
+      setOrder((current) => (current ? { ...current, chilexpressOtAttemptStatus: null } : current));
+      toast({ message: "Listo: ya puedes generar la etiqueta de nuevo." });
+      router.refresh();
+    } catch {
+      const message = "Error de red. Recarga el pedido y revisa su estado.";
+      setShippingError(message);
+      toast({ message, variant: "error" });
+    } finally {
+      setDiscardingAttempt(false);
+    }
+  }
+
+  // Consulta individual del estado del envio (solo lectura; sin webhooks).
+  async function handleFetchTracking() {
+    if (!order) return;
+
+    setLoadingTracking(true);
+    setShippingError(null);
+
+    try {
+      const response = await fetch(`/api/admin/pedidos/${order.id}/seguimiento`, { cache: "no-store" });
+      const payload = (await response.json().catch(() => null)) as { data?: TrackingInfo; message?: string } | null;
+
+      if (!response.ok || !payload?.data) {
+        const message = payload?.message ?? "No se pudo consultar el seguimiento.";
+        setShippingError(message);
+        toast({ message, variant: "error" });
+        return;
+      }
+
+      setTracking(payload.data);
+    } catch {
+      const message = "Error de red al consultar a Chilexpress.";
+      setShippingError(message);
+      toast({ message, variant: "error" });
+    } finally {
+      setLoadingTracking(false);
+    }
+  }
+
+  // Despacho hecho a mano (sucursal / Portal Empresa): guarda la OT y marca enviado. No llama a Chilexpress.
+
+  async function handleRegisterManualOt() {
+    if (!order) return;
+
+    const confirmed = window.confirm(
+      `¿Registrar la OT ${manualOt.trim()} para este pedido y marcarlo como enviado? Esto no genera ningún envío en Chilexpress.`,
+    );
+    if (!confirmed) return;
+
+    setRegisteringManualOt(true);
+    setShippingError(null);
+
+    try {
+      const response = await fetch(`/api/admin/pedidos/${order.id}/despacho-manual`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transportOrderNumber: manualOt }),
+      });
+      const payload = (await response.json().catch(() => null)) as
+        | { data?: { status?: OrderDetail["status"]; chilexpressTransportOrderNumber: string | null }; message?: string }
+        | null;
+
+      if (!response.ok || !payload?.data) {
+        const message = payload?.message ?? "No se pudo registrar la OT.";
+        setShippingError(message);
+        toast({ message, variant: "error" });
+        return;
+      }
+
+      setOrder((current) =>
+        current
+          ? {
+              ...current,
+              status: payload.data?.status ?? current.status,
+              chilexpressTransportOrderNumber: payload.data?.chilexpressTransportOrderNumber ?? null,
+            }
+          : current,
+      );
+      setManualOt("");
+      toast({ message: "OT registrada: pedido marcado como enviado y cliente avisado." });
+      router.refresh();
+    } catch {
+      const message = "Error de red. Recarga el pedido y revisa si la OT quedó registrada.";
+      setShippingError(message);
+      toast({ message, variant: "error" });
+    } finally {
+      setRegisteringManualOt(false);
     }
   }
 
@@ -422,6 +602,29 @@ export default function AdminPedidoDetallePage() {
         {order.deliveryMethod === "shipping" ? (
           <div className="rounded-[2px] border border-border bg-white p-5 space-y-3">
             <h2 className="text-[0.82rem] font-semibold text-text">Despacho Chilexpress</h2>
+
+            {order.chilexpressOtAttemptStatus && !order.chilexpressTransportOrderNumber ? (
+              <div className="space-y-2 rounded-[8px] border border-border-gold bg-[rgba(197,160,77,0.08)] p-3 text-sm text-text-mid">
+                <p className="font-medium text-text">Intento de etiqueta sin resolver</p>
+                <p>
+                  Un intento anterior no pudo confirmar si Chilexpress creó la OT. Para evitar un cobro doble no se
+                  generará otra. Revisa este pedido en el Portal Empresa de Chilexpress (referencia: {order.orderNumber}).
+                </p>
+                <ul className="list-disc pl-5 text-[13px]">
+                  <li>Si la OT existe: regístrala abajo con &quot;Registrar OT y marcar enviado&quot;.</li>
+                  <li>Si confirmas que NO existe: usa &quot;Permitir reintentar&quot;.</li>
+                </ul>
+                <button
+                  className="rounded-[8px] border border-border px-4 py-2 text-sm text-text-mid disabled:opacity-60"
+                  disabled={discardingAttempt}
+                  onClick={handleDiscardAttempt}
+                  type="button"
+                >
+                  {discardingAttempt ? "Procesando..." : "Permitir reintentar"}
+                </button>
+              </div>
+            ) : null}
+
             {order.chilexpressTransportOrderNumber ? (
               <div className="space-y-2 text-sm text-text-mid">
                 <p>
@@ -431,6 +634,33 @@ export default function AdminPedidoDetallePage() {
                 <p>Servicio: {order.chilexpressServiceDescription ?? order.chilexpressServiceTypeCode ?? "-"}</p>
                 <p>Origen: {order.chilexpressOriginCoverageCode ?? "-"}</p>
                 <p>Destino: {order.chilexpressDestinationCoverageCode ?? "-"}</p>
+                {order.chilexpressCertificateNumber ? <p>Certificado: {order.chilexpressCertificateNumber}</p> : null}
+
+                {order.status === "preparing" ? (
+                  <div className="space-y-2 rounded-[8px] border border-border-gold bg-[rgba(197,160,77,0.08)] p-3">
+                    <p>
+                      La etiqueta está lista. Imprímela, pégala al paquete y entrégalo a Chilexpress. Cuando lo hayas
+                      entregado, márcalo como enviado: se le avisará al cliente con su número de seguimiento.
+                    </p>
+                    <button
+                      className="rounded-[8px] bg-moss px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+                      disabled={markingShipped}
+                      onClick={handleMarkShipped}
+                      type="button"
+                    >
+                      {markingShipped ? "Marcando..." : "Marcar como enviado (ya entregué el paquete)"}
+                    </button>
+                  </div>
+                ) : null}
+
+                {order.status === "shipped" ? (
+                  <p className="text-[12px] text-text-light">
+                    {order.shippedEmailSentAt
+                      ? `Correo de despacho enviado al cliente el ${formatDate(order.shippedEmailSentAt)}.`
+                      : "El correo de despacho al cliente aún no se ha enviado (se envía una sola vez al marcar como enviado)."}
+                  </p>
+                ) : null}
+
                 <div className="flex flex-wrap gap-2">
                   <button
                     className="rounded-[8px] bg-moss px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
@@ -448,11 +678,44 @@ export default function AdminPedidoDetallePage() {
                   >
                     {reprintingLabel ? "Recuperando..." : "Recuperar / reimprimir etiqueta"}
                   </button>
+                  <button
+                    className="rounded-[8px] border border-border px-4 py-2 text-sm text-text-mid disabled:opacity-60"
+                    disabled={loadingTracking}
+                    onClick={handleFetchTracking}
+                    type="button"
+                  >
+                    {loadingTracking ? "Consultando..." : "Consultar estado en Chilexpress"}
+                  </button>
                 </div>
                 {!order.chilexpressLabelUrl ? (
                   <p className="text-[12px] text-text-light">
                     No hay etiqueta guardada para esta OT — usa &quot;Recuperar / reimprimir etiqueta&quot;.
                   </p>
+                ) : null}
+
+                {tracking ? (
+                  <div className="space-y-1 rounded-[8px] border border-border p-3 text-[13px]">
+                    <p>
+                      Estado: <span className="font-medium text-text">{tracking.status ?? "-"}</span>
+                      {tracking.locationStatus ? ` · ${tracking.locationStatus}` : ""}
+                    </p>
+                    {tracking.service ? <p>Servicio: {tracking.service}</p> : null}
+                    {tracking.delivery?.receptorName ? <p>Recibió: {tracking.delivery.receptorName}</p> : null}
+                    {tracking.events.length > 0 ? (
+                      <ul className="mt-1 space-y-1">
+                        {tracking.events.slice(0, 8).map((event, index) => (
+                          <li key={`${event.dateTime ?? "s/f"}-${index}`}>
+                            {event.dateTime ? `${formatDate(event.dateTime)} — ` : ""}
+                            {event.clientDescription ?? event.description}
+                            {event.location ? ` (${event.location})` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-text-light">Chilexpress aún no registra movimientos de este envío.</p>
+                    )}
+                    <p className="text-[11px] text-text-light">Consultado ahora. Los cambios no se actualizan solos: vuelve a consultar.</p>
+                  </div>
                 ) : null}
               </div>
             ) : (
@@ -460,18 +723,69 @@ export default function AdminPedidoDetallePage() {
                 <p>Este pedido todavia no tiene etiqueta Chilexpress.</p>
                 <button
                   className="rounded-[8px] bg-moss px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
-                  disabled={generatingOt || order.status !== "paid"}
+                  disabled={generatingOt || order.status !== "paid" || Boolean(order.chilexpressOtAttemptStatus)}
                   onClick={handleGenerateOt}
                   type="button"
                 >
-                  {generatingOt ? "Generando..." : "Generar etiqueta y marcar enviado"}
+                  {generatingOt ? "Generando..." : "Generar etiqueta"}
                 </button>
-                {order.status !== "paid" ? (
+                <p className="text-[12px] text-text-light">
+                  Generar la etiqueta no marca el pedido como enviado: queda en &quot;Preparando&quot; hasta que entregues el paquete a Chilexpress.
+                </p>
+                {order.status !== "paid" && order.status !== "preparing" && order.status !== "shipped" ? (
                   <p className="text-[12px] text-text-light">Disponible solo para pedidos pagados.</p>
+                ) : null}
+
+                {order.status === "paid" || order.status === "preparing" || order.status === "shipped" ? (
+                  <div className="space-y-2 border-t border-border pt-3">
+                    <p className="text-[12px] text-text-light">
+                      ¿Ya despachaste este pedido a mano en una sucursal o en el Portal Empresa? Registra aquí el número
+                      de OT: queda guardado en el pedido, se marca como enviado y se avisa al cliente con su número de
+                      seguimiento (así no se genera una segunda etiqueta).
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        className="min-w-[14rem] rounded-[8px] border border-border px-3 py-2 text-sm"
+                        inputMode="numeric"
+                        onChange={(event) => setManualOt(event.target.value)}
+                        placeholder="Número de OT (solo dígitos)"
+                        value={manualOt}
+                      />
+                      <button
+                        className="rounded-[8px] border border-border px-4 py-2 text-sm text-text-mid disabled:opacity-60"
+                        disabled={registeringManualOt || manualOt.trim() === ""}
+                        onClick={handleRegisterManualOt}
+                        type="button"
+                      >
+                        {registeringManualOt ? "Registrando..." : "Registrar OT y marcar enviado"}
+                      </button>
+                    </div>
+                  </div>
                 ) : null}
               </div>
             )}
             {shippingError ? <p className="text-sm text-error">{shippingError}</p> : null}
+          </div>
+        ) : null}
+
+        {order.deliveryMethod === "shipping" && order.chilexpressQuoteEffectiveValue !== null ? (
+          <div className="rounded-[2px] border border-border bg-white p-5 space-y-2 text-sm text-text-mid">
+            <h2 className="text-[0.82rem] font-semibold text-text">Cotización original del despacho</h2>
+            <p>
+              Servicio: {order.chilexpressServiceDescription ?? "-"} (código {order.chilexpressServiceTypeCode ?? "-"})
+            </p>
+            <p>Tarifa original: {order.chilexpressQuoteServiceValue !== null ? formatCLP(order.chilexpressQuoteServiceValue) : "-"}</p>
+            <p>
+              Tarifa con descuento:{" "}
+              {order.chilexpressQuoteServiceValueDiscount !== null ? formatCLP(order.chilexpressQuoteServiceValueDiscount) : "no informada por Chilexpress"}
+            </p>
+            <p>Tarifa considerada: {formatCLP(order.chilexpressQuoteEffectiveValue)} · Cobrado al cliente: {formatCLP(order.shippingCost)}</p>
+            <p>
+              Paquete: {order.chilexpressPackageWeightGrams ?? "-"} g,{" "}
+              {order.chilexpressPackageHeightCm ?? "-"}×{order.chilexpressPackageWidthCm ?? "-"}×{order.chilexpressPackageLengthCm ?? "-"} cm
+            </p>
+            <p>Valor declarado: {order.chilexpressQuoteDeclaredWorth !== null ? formatCLP(order.chilexpressQuoteDeclaredWorth) : "-"}</p>
+            {order.chilexpressQuotedAt ? <p>Cotizado el {formatDate(order.chilexpressQuotedAt)}</p> : null}
           </div>
         ) : null}
 

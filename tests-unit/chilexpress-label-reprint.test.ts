@@ -47,6 +47,35 @@ test("parsea la respuesta oficial de reimpresion y obtiene labelData/mime", () =
   assert.equal(response.labelMimeType, "image/jpeg");
 });
 
+// Forma REAL de la reimpresion, capturada en QA (1-dic-2026): `data.detail` es un OBJETO y la etiqueta viene
+// en `data.label` (hermana de detail), no dentro del detalle. Antes se leia solo detail.label y la
+// reimpresion siempre decia "sin etiqueta".
+test("reimpresion real: detail objeto + etiqueta en data.label", () => {
+  const response = parseTransportOrderResponse({
+    data: {
+      header: { certificateNumber: 712678941520, countOfGeneratedOrders: 12, transportOrderNumber: 712678942021 },
+      detail: {
+        transportOrderNumber: 712678942021,
+        reference: "REF:TEST-QA-1",
+        serviceDescription: "CHEX",
+        genericString1: "COPIA",
+        recipient: "Nombre Destinatario",
+      },
+      label: { labelData: "iVBORw0KGgo=", labelVersion: "V1.0", labelType: "Binary" },
+    },
+    statusCode: 0,
+    statusDescription: "Extraccion exitosa",
+    errors: null,
+  });
+
+  assert.equal(response.transportOrderNumber, "712678942021");
+  assert.equal(response.labelData, "iVBORw0KGgo=");
+  assert.equal(response.labelMimeType, "image/png");
+  assert.equal(response.apiStatusCode, 0);
+  assert.equal(response.detailStatusCode, null);
+  assert.equal(response.detailCount, 1);
+});
+
 test("respuesta de reimpresion sin etiqueta (labelData vacio, como en el ejemplo oficial) queda en null", () => {
   const response = parseTransportOrderResponse({
     data: { detail: [{ transportOrderNumber: 712100833404, label: { labelData: "", labelType: "Binary" } }] },
@@ -76,16 +105,14 @@ test("el body de creacion de OT (buildTransportOrderPayload) sigue siendo header
     package: { weightKg: 1, heightCm: 8, widthCm: 20, lengthCm: 28 },
     declaredWorth: 15000,
     labelType: 2,
-    recipient: { name: "Destinatario", email: "d@d.cl", phone: "1" },
+    recipient: { name: "Destinatario", email: "d@d.cl", phone: "56912345678" },
     address: { street: "Calle", number: "1", commune: "PROVIDENCIA" },
-    sender: { name: "Crecer", email: "r@r.cl", phone: "2", street: "Calle Origen", number: "2", commune: "Antofagasta" },
+    sender: { name: "Crecer", email: "r@r.cl", phone: "56987654321", street: "Calle Origen", number: "2", commune: "Antofagasta" },
   };
 
   const createBody = buildTransportOrderPayload({
     request,
     customerCardNumber: "18578680",
-    marketplaceRut: "96756430",
-    sellerRut: "96756430",
     productType: 3,
     declaredContent: 1,
   });

@@ -1,9 +1,18 @@
 import { relations } from "drizzle-orm";
-import { integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { integer, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 
 import { coupons } from "./coupons";
 import { products } from "./products";
 import { shippingPackages } from "./shipping";
+
+/** Una opcion de servicio tal como la devolvio el cotizador al momento de pagar (solo servicios de ida). */
+export type ChilexpressQuoteRateSnapshot = {
+  serviceTypeCode: string;
+  serviceDescription: string;
+  serviceValue: number;
+  serviceValueDiscount: number | null;
+  effectiveValue: number;
+};
 
 export const orders = pgTable("orders", {
   id: uuid("id").defaultRandom().primaryKey(),
@@ -29,6 +38,23 @@ export const orders = pgTable("orders", {
   chilexpressPackageWidthCm: integer("chilexpress_package_width_cm"),
   chilexpressPackageLengthCm: integer("chilexpress_package_length_cm"),
   chilexpressPackageId: uuid("chilexpress_package_id").references(() => shippingPackages.id, { onDelete: "set null" }),
+  // Trazabilidad de la cotizacion que el cliente pago (se congela al crear el pedido; nunca se recalcula).
+  // `shippingCost` sigue siendo lo efectivamente cobrado al cliente; aqui queda lo que dijo Chilexpress.
+  chilexpressQuoteServiceValue: integer("chilexpress_quote_service_value"),
+  chilexpressQuoteServiceValueDiscount: integer("chilexpress_quote_service_value_discount"),
+  chilexpressQuoteEffectiveValue: integer("chilexpress_quote_effective_value"),
+  chilexpressQuoteDeclaredWorth: integer("chilexpress_quote_declared_worth"),
+  chilexpressQuotedAt: timestamp("chilexpress_quoted_at", { withTimezone: true }),
+  chilexpressQuoteRates: jsonb("chilexpress_quote_rates").$type<ChilexpressQuoteRateSnapshot[]>(),
+  // Certificado (OT padre) que Chilexpress asigna al generar la OT.
+  chilexpressCertificateNumber: text("chilexpress_certificate_number"),
+  // Intento de crear OT: 'creating' se escribe ANTES de llamar a Chilexpress; 'uncertain' si no se pudo
+  // confirmar el resultado. Mientras exista, no se crea otra OT (ver ot-guard.ts).
+  chilexpressOtAttemptStatus: text("chilexpress_ot_attempt_status"),
+  chilexpressOtAttemptedAt: timestamp("chilexpress_ot_attempted_at", { withTimezone: true }),
+  // Correo "pedido enviado": claim atomico + marca de envio para no mandarlo dos veces.
+  shippedEmailClaimedAt: timestamp("shipped_email_claimed_at", { withTimezone: true }),
+  shippedEmailSentAt: timestamp("shipped_email_sent_at", { withTimezone: true }),
   couponId: uuid("coupon_id").references(() => coupons.id, { onDelete: "set null" }),
   discountAmount: integer("discount_amount").default(0).notNull(),
   adminNotes: text("admin_notes"),

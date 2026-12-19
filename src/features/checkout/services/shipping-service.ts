@@ -143,6 +143,10 @@ export type CalculateShippingCostResult =
         selectedRate: ChilexpressRateOption;
         rates: ChilexpressRateOption[];
         package: ResolvedPackage;
+        /** Valor declarado efectivamente usado al cotizar (el mismo que usara la OT). */
+        declaredWorth: number;
+        /** Momento exacto de la cotizacion. */
+        quotedAt: Date;
       };
     }
   | {
@@ -151,14 +155,68 @@ export type CalculateShippingCostResult =
       message: string;
     };
 
-function selectLowestEffectiveRate(rates: ChilexpressRateOption[]): ChilexpressRateOption | null {
-  return rates.reduce<ChilexpressRateOption | null>((selected, rate) => {
-    if (!selected || rate.effectiveValue < selected.effectiveValue) {
-      return rate;
-    }
+/** Codigos de servicio de logistica de devolucion observados (14, 16) y documentados (43, 44). */
+const RETURN_SERVICE_CODES = new Set(["14", "16", "43", "44"]);
 
-    return selected;
-  }, null);
+/**
+ * Servicios de LOGISTICA DE DEVOLUCION ("EXPRESS LDEV", "XTRE Log Dev", "LOG DEV ENC. GRANDES"):
+ * Chilexpress los devuelve junto a los demas con deliveryTime=0 ("todos"), pero sirven para que un
+ * cliente devuelva un paquete a la tienda, no para despachar un pedido. Nunca deben elegirse.
+ * (Con deliveryTime=3 el API devuelve SOLO estos; con 2, solo los de ida.)
+ */
+export function isReturnService(rate: Pick<ChilexpressRateOption, "serviceTypeCode" | "serviceDescription">): boolean {
+  return RETURN_SERVICE_CODES.has(rate.serviceTypeCode) || /log\s*dev|ldev|devoluci/i.test(rate.serviceDescription);
+}
+
+/** Servicio de ida mas barato (por valor efectivo). Excluye los servicios de devolucion. */
+export function selectLowestEffectiveRate(rates: ChilexpressRateOption[]): ChilexpressRateOption | null {
+  return rates
+    .filter((rate) => !isReturnService(rate))
+    .reduce<ChilexpressRateOption | null>((selected, rate) => {
+      if (!selected || rate.effectiveValue < selected.effectiveValue) {
+        return rate;
+      }
+
+      return selected;
+    }, null);
+}
+
+/**
+ * Datos de la cotizacion que se congelan en el pedido (columnas chilexpress_quote_*). Funcion pura:
+ *  - serviceValue: tarifa original del servicio elegido.
+ *  - serviceValueDiscount: tarifa con descuento si Chilexpress la informo (null si no).
+ *  - effectiveValue: lo que el sistema uso para cobrar (descuento si existe, si no la original).
+ *  - rates: todas las opciones de ida que vio el cliente, para poder auditar por que se eligio esa.
+ */
+export function buildQuoteSnapshot(quote: {
+  selectedRate: ChilexpressRateOption;
+  rates: ChilexpressRateOption[];
+  declaredWorth: number;
+  quotedAt: Date;
+}) {
+  return {
+    chilexpressQuoteServiceValue: Math.round(quote.selectedRate.serviceValue),
+    chilexpressQuoteServiceValueDiscount:
+      quote.selectedRate.serviceValueDiscount === null ? null : Math.round(quote.selectedRate.serviceValueDiscount),
+    chilexpressQuoteEffectiveValue: Math.round(quote.selectedRate.effectiveValue),
+    chilexpressQuoteDeclaredWorth: quote.declaredWorth,
+    chilexpressQuotedAt: quote.quotedAt,
+    chilexpressQuoteRates: quote.rates.map((rate) => ({
+      serviceTypeCode: rate.serviceTypeCode,
+      serviceDescription: rate.serviceDescription,
+      serviceValue: Math.round(rate.serviceValue),
+      serviceValueDiscount: rate.serviceValueDiscount === null ? null : Math.round(rate.serviceValueDiscount),
+      effectiveValue: Math.round(rate.effectiveValue),
+    })),
+  };
+}
+
+/**
+ * Valor declarado unico para cotizar Y para generar la OT (antes la cotizacion usaba el subtotal
+ * y la OT max(minimo, subtotal): podian diferir). Siempre entero, nunca menor al minimo configurado.
+ */
+export function resolveDeclaredWorth(subtotal: number | undefined, minimumDeclaredWorth: number): number {
+  return Math.max(Math.round(minimumDeclaredWorth), Math.round(subtotal ?? 0));
 }
 
 export async function calculateShippingCost(
@@ -208,16 +266,19 @@ export async function calculateShippingCost(
       };
     }
 
+    const declaredWorth = resolveDeclaredWorth(input.declaredWorth, config.declaredWorth);
     const rates = await getRates({
       originCoverageCode,
       destinationCoverageCode,
       package: resolvedPackage,
       productType: config.productType,
       contentType: config.contentType,
-      declaredWorth: input.declaredWorth,
+      declaredWorth,
     });
 
-    const selectedRate = selectLowestEffectiveRate(rates);
+    // Solo servicios de ida: los de devolucion (Log Dev) nunca se ofrecen ni se eligen.
+    const outboundRates = rates.filter((rate) => !isReturnService(rate));
+    const selectedRate = selectLowestEffectiveRate(outboundRates);
 
     if (!selectedRate) {
       return {
@@ -235,8 +296,10 @@ export async function calculateShippingCost(
         originCoverageCode,
         destinationCoverageCode,
         selectedRate,
-        rates,
+        rates: outboundRates,
         package: resolvedPackage,
+        declaredWorth,
+        quotedAt: new Date(),
       },
     };
   } catch (error) {
